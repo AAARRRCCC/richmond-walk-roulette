@@ -11,9 +11,9 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const [url, out, width = "1400", height = "900", waitMs = "15000"] = process.argv.slice(2);
+const [url, out, width = "1400", height = "900", waitMs = "15000", scale = "1"] = process.argv.slice(2);
 if (!url || !out) {
-  console.error("usage: node scripts/screenshot.mjs <url> <out.png> [width] [height] [waitMs]");
+  console.error("usage: node scripts/screenshot.mjs <url> <out.png> [width] [height] [waitMs] [scale]");
   process.exit(2);
 }
 const chrome = process.env.CHROME ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
@@ -71,7 +71,7 @@ await send("Page.enable");
 await send("Emulation.setDeviceMetricsOverride", {
   width: Number(width),
   height: Number(height),
-  deviceScaleFactor: 1,
+  deviceScaleFactor: Number(scale),
   mobile: Number(width) < 900,
 });
 await send("Page.navigate", { url });
