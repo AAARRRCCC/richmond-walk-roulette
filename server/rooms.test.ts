@@ -17,6 +17,7 @@ import {
   CLOSE_ROOM_FULL,
   MAX_MESSAGE_BYTES,
   ROOM_TTL_MS,
+  SPIN_LOCK_MS,
   type RoomSocket,
 } from "./rooms.ts";
 
@@ -55,6 +56,9 @@ const TOKEN_C = "device-token-cccc";
 
 const joinText = (room: string, token: string): string =>
   JSON.stringify({ t: "join", room, token });
+
+const sharedSetup = JSON.stringify({ t: "setup", o: { id: "carytown" }, b: 30 });
+const unsharedSetup = JSON.stringify({ t: "setup", o: null, b: 30 });
 
 /** A rooms instance on a controllable clock, starting at an arbitrary hour. */
 function roomsAt() {
@@ -130,12 +134,17 @@ test("a third device token is told the room is full and closed out", () => {
   const c = fakeSocket();
   rooms.join(a, joinText(ROOM, TOKEN_A));
   rooms.join(b, joinText(ROOM, TOKEN_B));
+  rooms.message(a, sharedSetup);
+  rooms.message(b, sharedSetup);
+  a.sent.length = 0;
+  b.sent.length = 0;
 
   assert.equal(rooms.join(c, joinText(ROOM, TOKEN_C)), "full");
   assert.deepEqual(kinds(c), ["full"]);
   assert.equal(c.closedWith?.code, CLOSE_ROOM_FULL);
   // The two walkers hear nothing about a stranger bouncing off the door.
-  assert.deepEqual(kinds(b), ["joined"]);
+  assert.deepEqual(a.sent, []);
+  assert.deepEqual(b.sent, []);
 });
 
 test("the same token back again is a reconnect: the seat's transport is replaced", () => {
@@ -149,7 +158,9 @@ test("the same token back again is a reconnect: the seat's transport is replaced
 
   assert.equal(rooms.join(aAgain, joinText(ROOM, TOKEN_A)), "reconnected");
   assert.equal(a.closedWith?.code, CLOSE_REPLACED);
-  assert.deepEqual(kinds(b), ["peer"]);
+  // A lone arrival with no departure first: the client re-sends its setup on
+  // every arrival, because the replacing page starts with nothing.
+  assert.deepEqual(b.sent, [JSON.stringify({ t: "peer", connected: true })]);
 
   // The relay now speaks to the new transport, not the replaced one.
   const hello = JSON.stringify({ t: "setup", minutes: 20 });
@@ -206,6 +217,8 @@ test("a disconnect tells the partner, and the seat survives for the token", () =
   const b = fakeSocket();
   rooms.join(a, joinText(ROOM, TOKEN_A));
   rooms.join(b, joinText(ROOM, TOKEN_B));
+  rooms.message(a, sharedSetup);
+  rooms.message(b, sharedSetup);
   b.sent.length = 0;
 
   rooms.disconnect(a);
@@ -214,9 +227,124 @@ test("a disconnect tells the partner, and the seat survives for the token", () =
   assert.equal(peer["t"], "peer");
   assert.equal(peer["connected"], false);
 
-  // Still a two-seat room: a stranger stays a third wheel while A is away.
+  // Still a two-seat room once both shared a start: a stranger stays a third wheel while A is away.
   const c = fakeSocket();
   assert.equal(rooms.join(c, joinText(ROOM, TOKEN_C)), "full");
+});
+
+test("a seat whose member never shared a start goes to the next device that opens the link", () => {
+  // The in-app-browser case: B opened the link in a messenger's browser, sent
+  // its consent-free setup, left, and now opens it again in Safari as a new token.
+  const { rooms } = roomsAt();
+  const a = fakeSocket();
+  const ghost = fakeSocket();
+  rooms.join(a, joinText(ROOM, TOKEN_A));
+  rooms.message(a, sharedSetup);
+  rooms.join(ghost, joinText(ROOM, TOKEN_B));
+  rooms.message(ghost, unsharedSetup);
+  rooms.disconnect(ghost);
+  a.sent.length = 0;
+
+  const c = fakeSocket();
+  assert.equal(rooms.join(c, joinText(ROOM, TOKEN_C)), "joined");
+  assert.deepEqual(kinds(c), ["joined"]);
+  assert.deepEqual(a.sent, [JSON.stringify({ t: "peer", connected: true })]);
+  rooms.message(c, sharedSetup);
+  assert.deepEqual(a.sent.slice(1), [sharedSetup], "the newcomer is A's partner now");
+
+  // The ghost's token is no longer a member: coming back is a third wheel.
+  const ghostAgain = fakeSocket();
+  assert.equal(rooms.join(ghostAgain, joinText(ROOM, TOKEN_B)), "full");
+});
+
+test("a newcomer takes a live seat that has not shared a start, and closes it out as full", () => {
+  const { rooms } = roomsAt();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  rooms.join(a, joinText(ROOM, TOKEN_A));
+  rooms.message(a, sharedSetup);
+  rooms.join(b, joinText(ROOM, TOKEN_B));
+  rooms.message(b, unsharedSetup);
+
+  const c = fakeSocket();
+  assert.equal(rooms.join(c, joinText(ROOM, TOKEN_C)), "joined");
+  assert.equal(b.closedWith?.code, CLOSE_ROOM_FULL);
+  assert.deepEqual(kinds(b).slice(-1), ["full"]);
+
+  // The displaced socket's own close event later must not touch the new seat.
+  a.sent.length = 0;
+  rooms.disconnect(b);
+  assert.deepEqual(a.sent, [], "A hears nothing about the displaced socket going");
+  rooms.message(a, sharedSetup);
+  assert.deepEqual(c.sent.slice(1), [sharedSetup]);
+});
+
+test("a seat whose member shared a start is never taken", () => {
+  const { rooms } = roomsAt();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  rooms.join(a, joinText(ROOM, TOKEN_A));
+  rooms.message(a, sharedSetup);
+  rooms.join(b, joinText(ROOM, TOKEN_B));
+  rooms.message(b, unsharedSetup);
+  rooms.message(b, sharedSetup);
+  rooms.disconnect(b);
+
+  const c = fakeSocket();
+  assert.equal(rooms.join(c, joinText(ROOM, TOKEN_C)), "full");
+  assert.equal(c.closedWith?.code, CLOSE_ROOM_FULL);
+  const bAgain = fakeSocket();
+  assert.equal(rooms.join(bAgain, joinText(ROOM, TOKEN_B)), "reconnected");
+});
+
+test("a spinner that rejoins on a fresh socket releases the lock", () => {
+  const { rooms } = roomsAt();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  rooms.join(a, joinText(ROOM, TOKEN_A));
+  rooms.join(b, joinText(ROOM, TOKEN_B));
+  rooms.message(a, JSON.stringify({ t: "spin", p: "shiplock" }));
+
+  const aAgain = fakeSocket();
+  rooms.join(aAgain, joinText(ROOM, TOKEN_A));
+  const spinB = JSON.stringify({ t: "spin", p: "carytown" });
+  rooms.message(b, spinB);
+  assert.deepEqual(aAgain.sent.slice(1), [spinB]);
+});
+
+test("only the spinner's own settle releases the lock", () => {
+  const { rooms } = roomsAt();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  rooms.join(a, joinText(ROOM, TOKEN_A));
+  rooms.join(b, joinText(ROOM, TOKEN_B));
+  a.sent.length = 0;
+
+  rooms.message(a, JSON.stringify({ t: "spin", p: "shiplock" }));
+  // B's own spin was dropped, but B's page does not know that and settles it.
+  rooms.message(b, JSON.stringify({ t: "settle", aborted: false }));
+  a.sent.length = 0;
+  rooms.message(b, JSON.stringify({ t: "spin", p: "carytown" }));
+  assert.deepEqual(a.sent, [], "A's spin is still in flight");
+});
+
+test("a spin lock expires on its own, so a silent spinner cannot wedge the room", () => {
+  const { rooms, tick } = roomsAt();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  rooms.join(a, joinText(ROOM, TOKEN_A));
+  rooms.join(b, joinText(ROOM, TOKEN_B));
+  a.sent.length = 0;
+
+  rooms.message(a, JSON.stringify({ t: "spin", p: "shiplock" }));
+  const spinB = JSON.stringify({ t: "spin", p: "carytown" });
+  tick(SPIN_LOCK_MS - 1);
+  rooms.message(b, spinB);
+  assert.deepEqual(a.sent, [], "still inside the bound: dropped");
+
+  tick(1);
+  rooms.message(b, spinB);
+  assert.deepEqual(a.sent, [spinB], "past the bound the lock is gone");
 });
 
 test("the 12-hour close tells both sides, and the id then reads closed, not fresh", () => {

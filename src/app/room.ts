@@ -259,6 +259,12 @@ export type RoomState = {
   partner: PartnerSide | null;
   /** Bumped on every successful join, so a rejoin re-asserts this side's setup. */
   joins: number;
+  /**
+   * Bumped on every `peer connected:true`, so this side re-sends to each new
+   * page of theirs. Not derivable from `peerConnected`: a rejoin that replaces
+   * a socket the relay still thought live arrives with no `false` before it.
+   */
+  peerArrivals: number;
 };
 
 export const initialRoom: RoomState = {
@@ -269,6 +275,7 @@ export const initialRoom: RoomState = {
   expiresAt: null,
   partner: null,
   joins: 0,
+  peerArrivals: 0,
 };
 
 export type RoomEvent =
@@ -319,6 +326,7 @@ export function reduceRoom(state: RoomState, event: RoomEvent): RoomState {
         peerConnected: event.connected,
         peerEverSeen: true,
         peerLeftAt: event.connected ? null : event.nowMs,
+        peerArrivals: event.connected ? state.peerArrivals + 1 : state.peerArrivals,
       };
     case "partnerSetup":
       return { ...state, partner: event.side };
@@ -349,6 +357,49 @@ export function presenceOf(state: RoomState): Presence {
       if (state.peerConnected) return "here";
       return state.peerEverSeen ? "away" : "waiting";
   }
+}
+
+/**
+ * Mirrors the relay's `SPIN_LOCK_MS` (server/rooms.ts): how long their
+ * announced spin holds the wheel without a settle.
+ */
+export const SPIN_HOLD_MS = 30_000;
+
+/**
+ * What the main button does under the lock gate (CONTEXT.md). Locking is the
+ * main button's job, not a control of its own, because the phone sheet hides
+ * everything below it. A gated spin also needs both sides on the line (the
+ * socket drops what it cannot send) and their last spin settled (the relay
+ * drops a spin while one is in flight); either way one screen would land alone.
+ */
+export type GateStep = "lock" | "reconnecting" | "away" | "wait" | "spin";
+
+export function gateStep(args: {
+  gated: boolean;
+  locked: boolean;
+  theirsLocked: boolean;
+  presence: Presence;
+  theirSpinInFlight: boolean;
+}): GateStep {
+  if (!args.gated) return "spin";
+  if (!args.locked) return "lock";
+  if (args.presence === "reconnecting") return "reconnecting";
+  if (args.presence !== "here") return "away";
+  return args.theirsLocked && !args.theirSpinInFlight ? "spin" : "wait";
+}
+
+/** Hidden at least this long, a page comes back on a fresh socket. */
+export const REJOIN_AFTER_HIDDEN_MS = 2_000;
+
+/**
+ * Whether coming back to the foreground, or the network returning, replaces
+ * the socket. A phone's socket can die while hidden and still read OPEN, and
+ * a rejoin with the same token is a seat replacement, so it costs nothing.
+ * `hiddenMs` is Infinity for the network. Never after a policy close.
+ */
+export function shouldRejoin(args: { final: boolean; socketOpen: boolean; hiddenMs: number }): boolean {
+  if (args.final) return false;
+  return !args.socketOpen || args.hiddenMs >= REJOIN_AFTER_HIDDEN_MS;
 }
 
 /** "11h 40m", or "under a minute" at the end. Never negative. */

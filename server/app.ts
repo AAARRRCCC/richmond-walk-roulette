@@ -5,21 +5,23 @@
  *
  * The Worker's three platform pieces land here as the #11 research decided:
  * the edge cache becomes in-process `lru-cache` instances under the existing
- * synthetic keys and TTLs; the rate-limit binding becomes an in-process
- * `rate-limiter-flexible` memory limiter charging the same weighted cost in
- * one atomic `consume`; HTMLRewriter becomes string substitution against the
- * built `index.html`, read once at boot with its anchors verified so a
- * drifted document fails the deploy instead of silently un-unfurling shares.
+ * synthetic keys and TTLs; the rate-limit binding becomes in-process
+ * `rate-limiter-flexible` memory limiters, one atomic `consume` per charge
+ * (BUDGETS says which request draws on which); HTMLRewriter becomes string
+ * substitution against the built `index.html`, read once at boot with its
+ * anchors verified so a drifted document fails the deploy instead of
+ * silently un-unfurling shares.
  *
  * Two #7 corrections live in this file rather than in any manifest: the
  * limiter keys on the address `clientIp` trusts rather than on any header a
  * client can write, and `/health` reports the running image tag, which is
  * what the probes and the "which tag is actually live" check both read.
  */
+import { createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, normalize, sep } from "node:path";
 import { LRUCache } from "lru-cache";
-import { RateLimiterMemory } from "rate-limiter-flexible";
+import { RateLimiterMemory, RateLimiterRes } from "rate-limiter-flexible";
 import {
   handleApiRequest,
   isochroneCacheKey,
@@ -57,17 +59,29 @@ const SHARE_CLIENT_CACHE_SECONDS = 300;
  */
 const ISOCHRONE_CACHE_BYTES = 256 * 1024 * 1024;
 
-/**
- * The Worker's rate-limit policy, now in-process (#11): 240 points a minute
- * per client, one atomic `consume(ip, cost)` instead of the binding's
- * `Promise.all` of unit calls.
- */
-const LIMIT_POINTS = 240;
-const LIMIT_DURATION_SECONDS = 60;
+type Budget = { points: number; duration: number };
+type Bucket = "general" | "route" | "hits";
 
-/** Matches the Worker: the hint must not retry inside the same window. */
-const RETRY_AFTER_SECONDS = 60;
-const RETRY_AFTER_JITTER_SECONDS = 5;
+/**
+ * Per-address budgets, each a fixed 60 s window. A request draws on exactly one.
+ * - general: the Worker's policy (#11) — engine work other than routes, weighted
+ *   by graph expansions, plus the `/ws` join (#14).
+ * - route: route misses. One origin warms 90–210 routes, so 1,200 covers two
+ *   room members behind one address each moving origin twice in a minute.
+ * - hits: answers from this process's caches. They cost the engine nothing,
+ *   but the endpoint is public, so raw request rate stays bounded.
+ */
+const BUDGETS = {
+  general: { points: 240, duration: 60 },
+  route: { points: 1_200, duration: 60 },
+  hits: { points: 2_400, duration: 60 },
+} satisfies Record<Bucket, Budget>;
+
+/**
+ * A cached ladder is megabytes where a cached route is bytes. Ten points
+ * holds isochrone hits to the 240 a minute they had before hits got a budget.
+ */
+const ISOCHRONE_HIT_COST = 10;
 
 const CONTENT_TYPES = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -102,18 +116,14 @@ export type AppOptions = {
   /** The built site: `dist/` from `npm run build`. */
   distDir: string;
   env: AppEnv;
-  /**
-   * Test override for the limiter budget. Production always wants the
-   * policy numbers; a test proving the 429 does not want to send 241
-   * requests to reach it.
-   */
-  limit?: { points: number; duration: number };
+  /** Test override for the budgets; production always wants BUDGETS. */
+  limits?: Partial<Record<Bucket, Budget>>;
 };
 
 export type App = {
   handle(request: Request): Promise<Response>;
   /**
-   * Charges one point against an address and says whether it fit. The `/ws`
+   * Charges one point of the general budget and says whether it fit. The `/ws`
    * upgrade path goes through this (#14: the limiter covers the join path)
    * — it cannot go through `handle`, because an upgrade is not a request
    * the fetch model can answer.
@@ -148,9 +158,12 @@ function jsonResponse(status: number, body: string): Response {
   });
 }
 
-function rateLimited(): Response {
-  const retryAfter =
-    RETRY_AFTER_SECONDS + Math.floor(Math.random() * (RETRY_AFTER_JITTER_SECONDS + 1));
+/** Whole seconds until the window resets; the client adds its own jitter. */
+function retryAfterSeconds(msBeforeNext: number): number {
+  return Math.max(1, Math.ceil(msBeforeNext / 1_000));
+}
+
+function rateLimited(retryAfter: number): Response {
   return new Response(JSON.stringify({ error: "rate-limited" }), {
     status: 429,
     headers: {
@@ -186,6 +199,18 @@ function cachedJson(body: Buffer): Response {
  */
 function logApiFailure(method: string, path: string, status: number, ms: number): void {
   console.error(JSON.stringify({ at: "api", method, path, status, ms }));
+}
+
+/**
+ * Keyed per process so a 429 line can be matched to its neighbours without
+ * printing the address: an unkeyed hash of an IPv4 address reverses by
+ * enumeration.
+ */
+const CLIENT_TAG_KEY = randomBytes(32);
+
+function logRateLimited(fields: Record<string, string | number>, ip: string): void {
+  const client = createHmac("sha256", CLIENT_TAG_KEY).update(ip).digest("hex").slice(0, 12);
+  console.error(JSON.stringify({ ...fields, status: 429, client }));
 }
 
 type NamedCache = LRUCache<string, Buffer>;
@@ -264,8 +289,25 @@ export async function createApp(options: AppOptions): Promise<App> {
     throw new Error(`dist/index.html is missing share anchors: ${missing.join(", ")}`);
   }
 
-  const limit = options.limit ?? { points: LIMIT_POINTS, duration: LIMIT_DURATION_SECONDS };
-  const limiter = new RateLimiterMemory({ points: limit.points, duration: limit.duration });
+  const budgets = { ...BUDGETS, ...options.limits };
+  const limiters = {
+    general: new RateLimiterMemory(budgets.general),
+    route: new RateLimiterMemory(budgets.route),
+    hits: new RateLimiterMemory(budgets.hits),
+  };
+
+  /** Null when the charge fit, otherwise the Retry-After in seconds. */
+  async function consume(bucket: Bucket, ip: string, cost: number): Promise<number | null> {
+    try {
+      await limiters[bucket].consume(ip, cost);
+      return null;
+    } catch (rejection) {
+      // A memory store only rejects with its result; anything else gets the full window.
+      const ms =
+        rejection instanceof RateLimiterRes ? rejection.msBeforeNext : budgets[bucket].duration * 1_000;
+      return retryAfterSeconds(ms);
+    }
+  }
 
   const isochroneCache: NamedCache = new LRUCache({
     maxSize: ISOCHRONE_CACHE_BYTES,
@@ -337,8 +379,7 @@ export async function createApp(options: AppOptions): Promise<App> {
       payload = await readJson(request.clone()).catch(() => null);
     }
 
-    // Consulted before the limiter is charged, because the charge is meant
-    // to be what the request costs the engine and a hit costs it nothing.
+    // Consulted first: a hit costs the engine nothing, so it draws on the hits budget.
     let cache: CacheEntry | null = null;
     if (isIsochrone) {
       cache = cacheEntry(isochroneCache, request, payload, isochroneCacheKey);
@@ -350,15 +391,19 @@ export async function createApp(options: AppOptions): Promise<App> {
       cache = cacheEntry(weatherCache, request, null, weatherCacheKey);
     }
 
-    const cost = cache?.hit ? 1 : isIsochrone ? isochroneQueryCost(payload, env) : 1;
-    try {
-      await limiter.consume(clientIp(request.headers), cost);
-    } catch {
-      // rate-limiter-flexible rejects with its own result object, not an
-      // Error; either way the answer to the client is the same 429.
-      const limited = rateLimited();
-      logApiFailure(request.method, url.pathname, limited.status, Date.now() - started);
-      return limited;
+    const bucket: Bucket = cache?.hit ? "hits" : isRoute ? "route" : "general";
+    const cost = !isIsochrone
+      ? 1
+      : bucket === "hits"
+        ? ISOCHRONE_HIT_COST
+        : isochroneQueryCost(payload, env);
+    const ip = clientIp(request.headers);
+    const retryAfter = await consume(bucket, ip, cost);
+    if (retryAfter !== null) {
+      const ms = Date.now() - started;
+      const fields = { at: "api", method: request.method, path: url.pathname, bucket, retryAfter, ms };
+      logRateLimited(fields, ip);
+      return rateLimited(retryAfter);
     }
 
     if (cache?.hit) return cachedJson(cache.hit);
@@ -394,12 +439,10 @@ export async function createApp(options: AppOptions): Promise<App> {
     },
 
     async charge(ip) {
-      try {
-        await limiter.consume(ip, 1);
-        return true;
-      } catch {
-        return false;
-      }
+      const retryAfter = await consume("general", ip, 1);
+      if (retryAfter === null) return true;
+      logRateLimited({ at: "ws", bucket: "general", retryAfter }, ip);
+      return false;
     },
   };
 }

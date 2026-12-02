@@ -63,7 +63,7 @@ export function PartnerRail(props: PartnerRailProps) {
 
   return (
     <aside
-      className={`mirror${compact ? " is-compact" : " panel"}${open ? " is-open" : ""}${staleness}`}
+      className={`mirror${compact ? " is-compact" : " win"}${open ? " is-open" : ""}${staleness}`}
       aria-label="their side"
     >
       {compact ? (

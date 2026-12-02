@@ -4,6 +4,7 @@ import {
   joinFrame,
   readSocketFrame,
   reduceRoom,
+  shouldRejoin,
   type PeerFrame,
 } from "./room";
 
@@ -43,21 +44,32 @@ export function useRoom(args: {
     if (room === null) return;
     dispatch({ type: "reset" });
     let closed = false;
+    /** Set by a policy close: this page is out of the room until it reloads. */
+    let final = false;
     let attempt = 0;
     let timer = 0;
+    let hiddenAt = document.visibilityState === "hidden" ? Date.now() : null;
+    /** A socket let go of for a rejoin, closed once the new one is in (the relay replaces it first). */
+    let stale: WebSocket | null = null;
+    const closeStale = (): void => {
+      stale?.close(1000, "rejoined");
+      stale = null;
+    };
 
     const connect = (): void => {
-      if (closed) return;
+      if (closed || final) return;
       const ws = new WebSocket(socketUrl());
       socketRef.current = ws;
       ws.addEventListener("open", () => ws.send(joinFrame(room, token)));
       ws.addEventListener("message", (event: MessageEvent<unknown>) => {
+        if (socketRef.current !== ws) return;
         // A binary frame stringifies to "[object Blob]" and is dropped as not JSON.
         const frame = readSocketFrame(String(event.data));
         if (frame === null) return;
         switch (frame.t) {
           case "joined":
             attempt = 0;
+            closeStale();
             dispatch({ type: "joined", peers: frame.peers, expiresInMs: frame.expiresInMs, nowMs: Date.now() });
             return;
           case "full":
@@ -79,36 +91,84 @@ export function useRoom(args: {
         }
       });
       ws.addEventListener("close", (event: CloseEvent) => {
-        if (socketRef.current === ws) socketRef.current = null;
-        if (closed) return;
+        // A socket this page already let go of (see `drop`) says nothing.
+        if (socketRef.current !== ws || closed) return;
+        socketRef.current = null;
+        closeStale();
         if (event.code === CLOSE_REPLACED) {
+          final = true;
           dispatch({ type: "replaced" });
           return;
         }
-        if (event.code === CLOSE_FULL || event.code === CLOSE_CLOSED || event.code === CLOSE_BAD) return;
+        if (event.code === CLOSE_FULL || event.code === CLOSE_CLOSED || event.code === CLOSE_BAD) {
+          final = true;
+          return;
+        }
         dispatch({ type: "lost" });
-        // Exponential with jitter; a relay restart brings everyone back at once otherwise.
-        const wait = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** attempt) * (0.7 + Math.random() * 0.6);
-        attempt += 1;
-        timer = window.setTimeout(connect, wait);
+        retryLater();
       });
     };
 
-    // A backgrounded phone loses its socket silently; coming back should not wait out the backoff.
-    const onVisible = (): void => {
-      if (document.visibilityState !== "visible" || closed) return;
-      if (socketRef.current === null) {
-        window.clearTimeout(timer);
-        connect();
-      }
+    const retryLater = (): void => {
+      window.clearTimeout(timer);
+      // Exponential with jitter; a relay restart brings everyone back at once otherwise.
+      const wait = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** attempt) * (0.7 + Math.random() * 0.6);
+      attempt += 1;
+      timer = window.setTimeout(connect, wait);
     };
-    document.addEventListener("visibilitychange", onVisible);
+
+    /** Let go of the current socket without waiting for it to say it died. */
+    const drop = (keep: boolean): void => {
+      const ws = socketRef.current;
+      socketRef.current = null;
+      if (keep && ws !== null) {
+        closeStale();
+        stale = ws;
+      } else {
+        ws?.close(1000, "dropped");
+      }
+      dispatch({ type: "lost" });
+    };
+
+    const rejoin = (hiddenMs: number): void => {
+      if (closed) return;
+      const ws = socketRef.current;
+      if (!shouldRejoin({ final, socketOpen: ws !== null && ws.readyState === WebSocket.OPEN, hiddenMs })) return;
+      // Kept until the new join lands, so the partner sees an arrival, not a departure first.
+      drop(true);
+      window.clearTimeout(timer);
+      attempt = 0;
+      connect();
+    };
+
+    const onVisibility = (): void => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      const hiddenMs = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+      hiddenAt = null;
+      rejoin(hiddenMs);
+    };
+    const onOnline = (): void => rejoin(Infinity);
+    // Sends would vanish from here on; say so now rather than when TCP gives up.
+    const onOffline = (): void => {
+      if (closed || final || socketRef.current === null) return;
+      drop(false);
+      retryLater();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
     connect();
 
     return () => {
       closed = true;
       window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      closeStale();
       socketRef.current?.close(1000, "leaving");
       socketRef.current = null;
     };

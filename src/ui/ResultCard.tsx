@@ -54,7 +54,8 @@ export type ResultCardProps = {
   onHoverRoute: (meters: number | null) => void;
   /** False when the measured walk does not finish before civil dusk. */
   fitsLight: boolean;
-  shareUrl: string;
+  /** Null inside a room: the room's own link is the only one to hand out. */
+  shareUrl: string | null;
   originName: string;
   /** The dial's budget, not the measured walk. */
   budgetMinutes: number;
@@ -66,6 +67,8 @@ export type ResultCardProps = {
   /** Phone layout: Spin lives in the sheet's bar, so the card offers directions and share only. */
   compact?: boolean;
   onSpinAgain: () => void;
+  /** True while the lock gate holds the main button. */
+  spinBlocked?: boolean;
   onRetryRoute: () => void;
   onDismiss: () => void;
 };
@@ -76,7 +79,7 @@ export function ResultCard(props: ResultCardProps) {
   const { state: shareState, lastUrl, fallbackRef, share } = useShareAction();
   const [chooser, setChooser] = useState(false);
 
-  const onShare = (): Promise<void> => share({ url: props.shareUrl });
+  const onShare = (): Promise<void> => share({ url: props.shareUrl ?? "" });
   const pending = props.routeLoading && !props.routeFailed;
   // Always the outbound leg, even on a round trip.
   const shown = route?.profile ?? null;
@@ -293,14 +296,16 @@ export function ResultCard(props: ResultCardProps) {
               <ArrowSquareOutIcon size={16} weight="bold" aria-hidden="true" />
               directions
             </button>
-            <button
-              type="button"
-              className="button"
-              onClick={() => void onShare()}
-            >
-              <ShareNetworkIcon size={16} weight="bold" aria-hidden="true" />
-              share
-            </button>
+            {props.shareUrl !== null && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => void onShare()}
+              >
+                <ShareNetworkIcon size={16} weight="bold" aria-hidden="true" />
+                share
+              </button>
+            )}
           </div>
           {chooser && <div className="result-chooser">{mapsLinks}</div>}
         </>
@@ -309,19 +314,22 @@ export function ResultCard(props: ResultCardProps) {
           <button
             type="button"
             className="button is-primary"
+            disabled={props.spinBlocked === true}
             onClick={props.onSpinAgain}
           >
             <ShuffleIcon size={16} weight="bold" aria-hidden="true" />
             spin again
           </button>
-          <button
-            type="button"
-            className="button"
-            onClick={() => void onShare()}
-          >
-            <ShareNetworkIcon size={16} weight="bold" aria-hidden="true" />
-            share
-          </button>
+          {props.shareUrl !== null && (
+            <button
+              type="button"
+              className="button"
+              onClick={() => void onShare()}
+            >
+              <ShareNetworkIcon size={16} weight="bold" aria-hidden="true" />
+              share
+            </button>
+          )}
           {mapsLinks}
         </div>
       )}
