@@ -4,7 +4,7 @@
  * The point of this module is one distinction: a response that will never
  * succeed (bad request, no route exists) versus one that failed this time
  * (rate limited, upstream hiccup, network drop). Prefetching warms dozens of
- * requests at once and will occasionally trip the Worker's rate limit, so
+ * requests at once and will occasionally trip the server's rate limit, so
  * treating a 429 as a final answer would permanently blank a contour or a
  * route for the rest of the session.
  */
@@ -57,12 +57,9 @@ function isTransient(status: number): boolean {
 }
 
 /**
- * The cap has to clear the Worker's rate-limit window, currently 60 seconds,
- * plus the jitter the Worker adds to its own Retry-After. Capping below that
- * means every retry lands inside the same window, all three attempts fail,
- * and the contour is lost for no reason. Waiting a minute is not pleasant,
- * but the warm-up runs in the background and a slow contour beats a missing
- * one.
+ * The server's Retry-After is the time left in its 60 s window, so the cap
+ * has to clear a full window plus the jitter below. Capping lower would land
+ * a retry inside the window it was refused in.
  */
 const MAX_BACKOFF_MS = 70_000;
 
