@@ -24,7 +24,8 @@ const DEVICE_TOKEN = /^[A-Za-z0-9_-]{8,64}$/;
 
 /** The id as the relay stores it, or null when the string is not one. */
 export function normaliseRoomId(raw: string): string | null {
-  const id = raw.toUpperCase();
+  // A linkifier can take the sentence's closing `.` or `)` into the URL.
+  const id = raw.replace(/[.,;:!?)\]}'"]+$/, "").toUpperCase();
   return ROOM_ID.test(id) ? id : null;
 }
 

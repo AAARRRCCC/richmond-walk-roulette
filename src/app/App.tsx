@@ -11,6 +11,7 @@ import {
 import {
   CaretDownIcon,
   CaretRightIcon,
+  LockIcon,
   ShuffleIcon,
   UsersIcon,
 } from "@phosphor-icons/react";
@@ -120,13 +121,17 @@ import { describeMeetClause, meetSplit } from "./meet";
 import {
   deviceToken,
   forgetSelf,
+  gateStep,
+  presenceOf,
   recallSelf,
   rememberSelf,
   settleFrame,
   setupFrame,
+  SPIN_HOLD_MS,
   spinFrame,
   wireOrigin,
   type PeerFrame,
+  type Presence,
   type SideSetup,
 } from "./room";
 import { mintDeviceToken, mintRoomId } from "./room-id";
@@ -633,7 +638,8 @@ export function App() {
     : null;
   const partnerName = partner?.name ?? "their start";
 
-  const startReel = (winner: Place, by: "me" | "them") => {
+  /** `by` is null for a spin the room never heard about. */
+  const startReel = (winner: Place, by: "me" | "them" | null) => {
     spinnerRef.current = by;
     const ready = fetchWalkingRoute(origin, winner).then((winnerRoute) => {
       bumpRoutes();
@@ -647,22 +653,54 @@ export function App() {
 
   /** The lock gate (CONTEXT.md): with a partner's start in the room, both sides lock in before a spin. */
   const lockGate = roomId !== null && consented && partner !== null;
-  const bothLocked = locked && (theirs?.locked ?? false);
+  const presence = presenceOf(room);
+  /**
+   * Their announced spin, until its settle: the relay's lock seen from here.
+   * The relay drops it when their transport goes, so a departure or a new
+   * arrival of theirs ends it too.
+   */
+  const [theirSpin, setTheirSpin] = useState<{
+    at: number;
+    arrivals: number;
+  } | null>(null);
+  const theirSpinInFlight =
+    theirSpin !== null &&
+    room.peerConnected &&
+    theirSpin.arrivals === room.peerArrivals;
+  useEffect(() => {
+    if (theirSpin === null) return;
+    const timer = window.setTimeout(
+      () => setTheirSpin(null),
+      Math.max(0, theirSpin.at + SPIN_HOLD_MS - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [theirSpin]);
+  const step = gateStep({
+    gated: lockGate,
+    locked,
+    theirsLocked: theirs?.locked ?? false,
+    presence,
+    theirSpinInFlight,
+  });
 
   const spin = () => {
     if (candidates.length === 0 || drawable.length === 0 || routesWarming)
       return;
-    if (lockGate && !bothLocked) return;
+    if (step !== "spin") return;
     playPress();
     // Drawn up front and sent before the reel turns, so both screens land on it (#9).
+    // Only a gated spin is shared: before both starts are in, there is no pool in common.
     const winner = candidates[randomIndex(candidates.length)]!;
-    if (roomId !== null) send(spinFrame(winner.id));
-    startReel(winner, "me");
+    if (lockGate) send(spinFrame(winner.id));
+    startReel(winner, lockGate ? "me" : null);
   };
 
   useEffect(() => {
     peerRef.current = (frame) => {
+      if (frame.t === "settle") setTheirSpin(null);
       if (frame.t === "spin") {
+        if (!lockGate) return;
+        setTheirSpin({ at: Date.now(), arrivals: room.peerArrivals });
         const winner = PLACES.find((place) => place.id === frame.winnerId);
         if (winner === undefined) return;
         // Theirs was relayed, so theirs won; a reel of ours already turning follows it.
@@ -682,23 +720,24 @@ export function App() {
     };
   });
 
-  // Abort a spin whose pool changed underneath it.
+  // Abort a spin whose pool changed underneath it. Not one of theirs: its
+  // winner came from their pool, and aborting here alone would split the screens.
   const lastKeyRef = useRef(candidateKey);
   useEffect(() => {
     if (lastKeyRef.current === candidateKey) return;
     lastKeyRef.current = candidateKey;
-    if (state.spinning) {
-      if (spinnerRef.current === "me") send(settleFrame(true));
-      spinnerRef.current = null;
-      cancelSpin();
+    if (state.spinning && spinnerRef.current !== "them")
       dispatch({ type: "spinCancel" });
-    }
-  }, [candidateKey, state.spinning, cancelSpin, send]);
+  }, [candidateKey, state.spinning]);
 
   // Layout effect: a frame callback queued before the commit must not land a stale winner.
+  // Every way a reel of ours ends short of landing releases the room's spin lock here.
   useLayoutEffect(() => {
-    if (!state.spinning) cancelSpin();
-  }, [state.spinning, cancelSpin]);
+    if (state.spinning) return;
+    cancelSpin();
+    if (spinnerRef.current === "me") send(settleFrame(true));
+    spinnerRef.current = null;
+  }, [state.spinning, cancelSpin, send]);
 
   useEffect(() => {
     if (!state.pickingOrigin) return;
@@ -913,7 +952,7 @@ export function App() {
     locked,
   };
   const setupText = setupFrame(mySetup);
-  // Also when they arrive: the relay forwards to a partner who is there, not to one who will be.
+  // Also on every arrival of theirs: the relay forwards to a partner who is there, not to one who will be.
   useEffect(() => {
     if (roomId === null || room.status !== "open" || scrubbing) return;
     send(setupText);
@@ -921,7 +960,7 @@ export function App() {
     roomId,
     room.status,
     room.joins,
-    room.peerConnected,
+    room.peerArrivals,
     scrubbing,
     setupText,
     send,
@@ -1194,30 +1233,45 @@ export function App() {
     </header>
   );
 
+  const lockIn = (): void => {
+    playPress();
+    setLockedMinutes(state.budgetMinutes);
+  };
+
   const spinButton = (
     <button
       type="button"
       ref={spinRef}
       className="button is-spin"
-      onClick={spin}
+      onClick={step === "lock" ? lockIn : spin}
       aria-describedby={emptyPool ? emptyNoticeId : undefined}
       disabled={
-        !originChosen ||
-        (lockGate && !bothLocked) ||
-        candidates.length === 0 ||
-        drawable.length === 0 ||
-        routesWarming ||
-        state.spinning ||
-        picking ||
-        status !== "ready"
+        step === "lock"
+          ? state.spinning || picking || status !== "ready"
+          : !originChosen ||
+            step !== "spin" ||
+            candidates.length === 0 ||
+            drawable.length === 0 ||
+            routesWarming ||
+            state.spinning ||
+            picking ||
+            status !== "ready"
       }
     >
-      <ShuffleIcon size={18} weight="bold" aria-hidden="true" />
-      {lockGate && !bothLocked
-        ? locked
+      {step === "spin" ? (
+        <ShuffleIcon size={18} weight="bold" aria-hidden="true" />
+      ) : (
+        <LockIcon size={18} weight="bold" aria-hidden="true" />
+      )}
+      {step === "lock"
+        ? `lock in ${state.budgetMinutes} min`
+        : step === "wait"
           ? "waiting for them"
-          : "lock in first"
-        : state.spinning
+          : step === "reconnecting"
+            ? "reconnecting…"
+            : step === "away"
+              ? AWAY_LABEL[presence]
+              : state.spinning
           ? "spinning"
           : status === "ready" && routesWarming
             ? state.climb === "any"
@@ -1227,6 +1281,31 @@ export function App() {
               ? "spin again"
               : "spin"}
     </button>
+  );
+
+  const roomPanel = roomId !== null && (
+      <RoomPanel
+        room={room}
+        roomUrl={roomUrl(window.location.origin, roomId)}
+        origin={origin}
+        originChosen={originChosen}
+        consented={consented}
+        partnerFailure={state.partnerFailure}
+        permissionHint={permissionHint}
+        locating={locating}
+        onStartRoom={startRoom}
+        onShareStart={() => setConsented(true)}
+        onUseMyLocation={useMyLocation}
+        onPickOnMap={beginPick}
+        onSelectPreset={(next: Origin) =>
+          dispatch({ type: "origin", origin: next })
+        }
+        onLeave={leaveRoom}
+        onNewRoom={() => {
+          leaveRoom();
+          startRoom();
+        }}
+      />
   );
 
   const panel = (
@@ -1245,30 +1324,7 @@ export function App() {
           onOpenPage={wide ? undefined : () => setPage("origin")}
         />
       )}
-      {roomId !== null && (
-        <RoomPanel
-          room={room}
-          roomUrl={roomUrl(window.location.origin, roomId)}
-          origin={origin}
-          originChosen={originChosen}
-          consented={consented}
-          partnerFailure={state.partnerFailure}
-          permissionHint={permissionHint}
-          locating={locating}
-          onStartRoom={startRoom}
-          onShareStart={() => setConsented(true)}
-          onUseMyLocation={useMyLocation}
-          onPickOnMap={beginPick}
-          onSelectPreset={(next: Origin) =>
-            dispatch({ type: "origin", origin: next })
-          }
-          onLeave={leaveRoom}
-          onNewRoom={() => {
-            leaveRoom();
-            startRoom();
-          }}
-        />
-      )}
+      {roomPanel}
       {state.locationNotice && (
         <div className="notice-stack" {...inertWhen(picking)}>
           <p
@@ -1374,26 +1430,12 @@ export function App() {
         />
       )}
 
-      {lockGate && (
+      {lockGate && locked && (
         <div className="lock-row" {...inertWhen(picking)}>
-          {locked ? (
-            <p className="meet-hint" role="status">
-              locked in at <strong>{state.budgetMinutes} min</strong>.
-              {theirs?.locked ? "" : " waiting for them."}
-            </p>
-          ) : (
-            <button
-              type="button"
-              className="button"
-              disabled={picking || status !== "ready"}
-              onClick={() => {
-                playPress();
-                setLockedMinutes(state.budgetMinutes);
-              }}
-            >
-              lock in {state.budgetMinutes} min
-            </button>
-          )}
+          <p className="meet-hint" role="status">
+            locked in at <strong>{state.budgetMinutes} min</strong>.
+            {theirs?.locked ? "" : " waiting for them."}
+          </p>
         </div>
       )}
 
@@ -1491,7 +1533,11 @@ export function App() {
           hoverMeters={hoverMeters}
           onHoverRoute={setHoverMeters}
           fitsLight={walkFitsLight}
-          shareUrl={shareUrl(window.location.origin, shareInput)}
+          shareUrl={
+            roomId === null
+              ? shareUrl(window.location.origin, shareInput)
+              : null
+          }
           originName={origin.name}
           budgetMinutes={state.budgetMinutes}
           sharedArrival={state.shared !== null}
@@ -1499,6 +1545,7 @@ export function App() {
           partnerName={partnerName}
           compact={!wide}
           onSpinAgain={spin}
+          spinBlocked={step !== "spin"}
           onRetryRoute={() => dispatch({ type: "routeAttempt", attempt: 0 })}
           onDismiss={() => {
             // The pressed button is inside the card this unmounts; move focus first.
@@ -1624,7 +1671,11 @@ export function App() {
           bar={spinButton}
         >
           {landing ? (
-            spinSlot
+            <>
+              {/* The invite and consent controls outlive a result card. */}
+              {roomPanel && <div className="panel">{roomPanel}</div>}
+              {spinSlot}
+            </>
           ) : (
             <>
               {panel}
@@ -1790,6 +1841,17 @@ export function App() {
     </div>
   );
 }
+
+/** The main button while the other side cannot hear a spin. */
+const AWAY_LABEL = {
+  here: "spin",
+  waiting: "waiting for them",
+  reconnecting: "reconnecting…",
+  away: "they're away",
+  closed: "room closed",
+  full: "room is full",
+  replaced: "open in another tab",
+} satisfies Record<Presence, string>;
 
 /** The dial's cap note, naming the condition that is clamping it. */
 function capNote(

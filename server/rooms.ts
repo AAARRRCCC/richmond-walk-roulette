@@ -3,9 +3,10 @@
  *
  * The server's whole role is in CONTEXT.md's glossary line for "Relay": it
  * orders and forwards messages and never computes a pool or picks a winner.
- * The one piece of meaning it holds is serialization — first spin wins, so a
- * `spin` that arrives while another is in flight is dropped rather than
- * forwarded, and the second spinner's client follows the relayed one (#9).
+ * It reads two facts off a frame and nothing more: that a spin is in flight
+ * (first spin wins; a competing `spin` is dropped and its sender follows the
+ * relayed one, #9), and that a member has shared a start (`setup` with a
+ * non-null `o`), which is what makes their seat theirs.
  *
  * State is an in-memory `Map` and nothing else (#8): the 12-hour clock lives
  * in server memory, a restart extends a room's life by up to 12 hours
@@ -33,6 +34,13 @@ function readFrame(text: string): Json {
   }
 }
 
+/**
+ * How long a spin holds the lock without a `settle`. A reel lands in well under
+ * ten seconds; this bounds a spinner whose page went quiet mid-reel. The client
+ * mirrors it as `SPIN_HOLD_MS` in src/app/room.ts.
+ */
+export const SPIN_LOCK_MS = 30_000;
+
 /** How long a room lives from the moment its id first opens it. */
 export const ROOM_TTL_MS = 12 * 60 * 60 * 1_000;
 
@@ -52,8 +60,8 @@ const ROOM_ID = /^[0-9A-HJKMNP-TV-Z]{8}$/;
 
 /**
  * A device token names a seat (glossary: same token = the same walker back
- * again; a third token = a third wheel). Client-minted, so the shape is a
- * bound on garbage rather than a format the server assigns.
+ * again). Client-minted, so the shape is a bound on garbage rather than a
+ * format the server assigns.
  */
 const DEVICE_TOKEN = /^[A-Za-z0-9_-]{8,64}$/;
 
@@ -74,6 +82,11 @@ type Seat = {
   token: string;
   /** Null between a disconnect and the same token's return. */
   socket: RoomSocket | null;
+  /**
+   * True once this member sent a start. Until then the seat is provisional: a
+   * link opened in an in-app browser must not lock out the real one.
+   */
+  shared: boolean;
 };
 
 type Room = {
@@ -83,6 +96,7 @@ type Room = {
   seats: Seat[];
   /** Token holding the spin lock, or null when no spin is in flight. */
   spinningToken: string | null;
+  spinningSince: number;
 };
 
 /** What `join` did, so the socket layer can react without re-deriving it. */
@@ -199,7 +213,7 @@ export function createRooms(now: () => number = Date.now): Rooms {
     let room = rooms.get(id);
     let outcome: JoinOutcome;
     if (!room) {
-      room = { id, expiresAt: now() + ROOM_TTL_MS, seats: [], spinningToken: null };
+      room = { id, expiresAt: now() + ROOM_TTL_MS, seats: [], spinningToken: null, spinningSince: 0 };
       rooms.set(id, room);
       outcome = "created";
     } else {
@@ -207,6 +221,10 @@ export function createRooms(now: () => number = Date.now): Rooms {
     }
 
     const existing = room.seats.find((seat) => seat.token === token);
+    // Prefer a seat nobody is sitting in.
+    const provisional = room.seats
+      .filter((seat) => !seat.shared)
+      .toSorted((a, b) => Number(a.socket !== null) - Number(b.socket !== null))[0];
     if (existing) {
       // Same token: the same walker back again. The old transport, if any,
       // is replaced rather than doubled — one seat never speaks twice.
@@ -216,16 +234,28 @@ export function createRooms(now: () => number = Date.now): Rooms {
       }
       existing.socket = socket;
       memberships.set(socket, { room, seat: existing });
+      // A lock never outlives the transport that took it.
+      if (room.spinningToken === token) room.spinningToken = null;
       outcome = "reconnected";
-    } else if (room.seats.length >= 2) {
-      // A third device. The client renders "this room already has two
-      // walkers" with its solo escape hatch (#10); the relay only names
-      // the fact.
+    } else if (room.seats.length >= 2 && provisional === undefined) {
+      // A third device. The client renders "room is full" with its solo
+      // escape hatch (#10); the relay only names the fact.
       say(socket, frame("full"));
       hangUp(socket, CLOSE_ROOM_FULL, "room is full");
       return "full";
     } else {
-      const seat: Seat = { token, socket };
+      if (room.seats.length >= 2 && provisional !== undefined) {
+        // Full, as far as the displaced page can tell: a policy close, so it
+        // does not reconnect and take the seat straight back.
+        if (provisional.socket) {
+          memberships.delete(provisional.socket);
+          say(provisional.socket, frame("full"));
+          hangUp(provisional.socket, CLOSE_ROOM_FULL, "room is full");
+        }
+        if (room.spinningToken === provisional.token) room.spinningToken = null;
+        room.seats.splice(room.seats.indexOf(provisional), 1);
+      }
+      const seat: Seat = { token, socket, shared: false };
       room.seats.push(seat);
       memberships.set(socket, { room, seat });
     }
@@ -254,20 +284,22 @@ export function createRooms(now: () => number = Date.now): Rooms {
       return;
     }
 
-    // The one read the relay performs on a payload: the spin lock. The
-    // payload itself is forwarded verbatim either way — the server never
-    // learns what a winner is, only that one is in flight.
+    // The payload is forwarded verbatim either way: the server never learns
+    // what a winner or a start is, only that one is in flight or was given.
     const message = readFrame(text);
     const kind = isJsonObject(message) && isString(message["t"]) ? message["t"] : null;
     if (kind === "spin") {
-      if (room.spinningToken !== null && room.spinningToken !== seat.token) {
-        // Second spin while one is in flight: first spin wins, this one is
-        // dropped, and the losing client follows the relayed winner.
+      const held = room.spinningToken !== null && now() - room.spinningSince < SPIN_LOCK_MS;
+      if (held && room.spinningToken !== seat.token) {
+        // First spin wins: this one is dropped, and its client follows the relayed winner.
         return;
       }
       room.spinningToken = seat.token;
+      room.spinningSince = now();
     } else if (kind === "settle") {
-      room.spinningToken = null;
+      if (room.spinningToken === seat.token) room.spinningToken = null;
+    } else if (kind === "setup" && isJsonObject(message) && isJsonObject(message["o"] ?? null)) {
+      seat.shared = true;
     }
 
     const partner = partnerOf(room, seat.token);
